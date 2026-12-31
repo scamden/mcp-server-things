@@ -149,9 +149,9 @@ class ThingsMCPConfig(BaseSettings):
     )
     
     max_checklist_items: int = Field(
-        default=50,
+        default=100,
         ge=1,
-        le=200,
+        le=100,
         description="Maximum number of checklist items"
     )
     

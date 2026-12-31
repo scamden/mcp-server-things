@@ -276,6 +276,25 @@ def run_tool(
     server, fake = _make_server()
     if seed:
         seed(fake)
+    read_count = 0
+
+    async def read_receipt(item_id: str) -> Dict[str, Any]:
+        nonlocal read_count
+        read_count += 1
+        requested_items = kwargs.get("items", kwargs.get("checklist_items", []))
+        checklist = [] if tool_name in {
+            "add_checklist_items", "prepend_checklist_items", "replace_checklist_items"
+        } and read_count == 1 else [
+            {"title": title, "status": "incomplete"} for title in requested_items
+        ]
+        return {
+            "uuid": item_id,
+            "type": "project" if tool_name in {"add_project", "update_project"} else "to-do",
+            "dueDate": kwargs.get("deadline") or None,
+            "checklist": checklist,
+        }
+
+    server.tools.get_todo_by_id = read_receipt
     patches = _patched_things_lookups()
     for p in patches:
         p.start()

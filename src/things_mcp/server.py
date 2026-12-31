@@ -285,6 +285,120 @@ class ThingsMCPServer:
             logger.debug(f"Failed to compute registered tool count from FastMCP registry: {e}")
             return 0
 
+    async def _write_checklist_items(
+        self, todo_id: str, items: List[str], operation: str
+    ) -> Dict[str, Any]:
+        """Write once, then confirm the exact task's ordered checklist."""
+        if not items and operation != 'replace':
+            return self._write_error("NO_CHECKLIST_ITEMS", "At least one checklist item is required")
+        if any('\n' in title or '\r' in title for title in items):
+            return self._write_error(
+                "VALIDATION_ERROR", "Checklist item titles cannot contain line breaks", field="items",
+            )
+        if len(items) > self.config.max_checklist_items:
+            return self._write_error(
+                "VALIDATION_ERROR",
+                f"Checklist cannot exceed {self.config.max_checklist_items} items",
+                field="items",
+            )
+        try:
+            before = await self.tools.get_todo_by_id(todo_id)
+        except ValueError:
+            return self._write_error("NOT_FOUND", "Checklist target was not found")
+        except Exception:
+            return self._write_error("CHECKLIST_READ_FAILED", "Could not inspect checklist; no write was attempted")
+        if before.get('uuid') != todo_id:
+            return self._write_error("CHECKLIST_READ_FAILED", "Could not confirm checklist target; no write was attempted")
+        if before.get('type') != 'to-do':
+            return self._write_error("INVALID_TYPE", "Checklist target must be a to-do")
+        existing = before.get('checklist')
+        if not isinstance(existing, list):
+            return self._write_error("CHECKLIST_READ_FAILED", "Could not inspect checklist; no write was attempted")
+        new = [{'title': title, 'status': 'incomplete'} for title in items]
+        expected = {'add': existing + new, 'prepend': new + existing, 'replace': new}[operation]
+        if len(expected) > self.config.max_checklist_items:
+            return self._write_error(
+                "VALIDATION_ERROR",
+                f"Checklist cannot exceed {self.config.max_checklist_items} items",
+                field="items",
+            )
+
+        write = {
+            'add': self.tools.add_checklist_items,
+            'prepend': self.tools.prepend_checklist_items,
+            'replace': self.tools.replace_checklist_items,
+        }[operation]
+        result = await write(todo_id=todo_id, items=items)
+        if not result.get('success'):
+            return result
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3.0
+        while True:
+            try:
+                after = await self.tools.get_todo_by_id(todo_id)
+                if after.get('uuid') == todo_id and after.get('checklist') == expected:
+                    return {**result, 'verified': True}
+            except Exception:
+                pass
+            if loop.time() >= deadline:
+                return self._write_error(
+                    "CHECKLIST_UNCONFIRMED",
+                    "Checklist may have changed; check Things before retrying",
+                    item_id=todo_id,
+                )
+            await asyncio.sleep(0.25)
+
+    async def _verify_item_fields(
+        self, item_id: Optional[str], item_type: str, result: Dict[str, Any],
+        deadline: Optional[str] = None, checklist_items: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Confirm requested fields on one item after a successful write."""
+        if not result.get('success'):
+            return result
+        requested_fields = [
+            field for field, requested in (
+                ('deadline', deadline is not None),
+                ('checklist', checklist_items is not None),
+            ) if requested
+        ]
+
+        def unconfirmed(fields: List[str]) -> Dict[str, Any]:
+            error_code = "CHECKLIST_UNCONFIRMED" if 'checklist' in fields else "DEADLINE_UNCONFIRMED"
+            return self._write_error(
+                error_code,
+                f"Could not confirm {', '.join(fields)}; check Things before retrying",
+                item_id=item_id,
+                unconfirmed_fields=fields,
+            )
+
+        if not item_id:
+            return unconfirmed(requested_fields)
+        expected_checklist = (
+            [{'title': title, 'status': 'incomplete'} for title in checklist_items]
+            if checklist_items is not None else None
+        )
+        loop = asyncio.get_running_loop()
+        readback_deadline = loop.time() + 3.0
+        missing = requested_fields
+        while True:
+            try:
+                item = await self.tools.get_todo_by_id(item_id)
+                if item.get('uuid') == item_id and item.get('type') == item_type:
+                    missing = []
+                    if deadline is not None and item.get('dueDate') != (deadline or None):
+                        missing.append('deadline')
+                    if expected_checklist is not None and item.get('checklist') != expected_checklist:
+                        missing.append('checklist')
+                else:
+                    missing = requested_fields
+                if not missing:
+                    return {**result, 'verified': True}
+            except Exception:
+                missing = requested_fields
+            if loop.time() >= readback_deadline:
+                return unconfirmed(missing)
+            await asyncio.sleep(0.25)
+
     def _register_tools(self) -> None:
         """Register all MCP tools with the server."""
         
@@ -495,6 +609,20 @@ class ThingsMCPServer:
                     except Exception as e:
                         return self._write_error("INVALID_DEADLINE", str(e), field="deadline")
 
+                if checklist_items is not None and len(checklist_items) > self.config.max_checklist_items:
+                    return self._write_error(
+                        "VALIDATION_ERROR",
+                        f"Checklist cannot exceed {self.config.max_checklist_items} items",
+                        field="checklist_items",
+                    )
+                if checklist_items is not None and any(
+                    '\n' in title or '\r' in title for title in checklist_items
+                ):
+                    return self._write_error(
+                        "VALIDATION_ERROR", "Checklist item titles cannot contain line breaks",
+                        field="checklist_items",
+                    )
+
                 # Convert comma-separated tags to list
                 tag_list = _parse_tag_list(tags)
                 result = await self.tools.add_todo(
@@ -522,6 +650,11 @@ class ThingsMCPServer:
                         if tag_info.get('warnings'):
                             result['tag_warnings'] = tag_info['warnings']
                 
+                if result.get('success') and (deadline is not None or checklist_items is not None):
+                    return await self._verify_item_fields(
+                        result.get('todo_id'), 'to-do', result,
+                        deadline=deadline, checklist_items=checklist_items,
+                    )
                 return result
             except Exception as e:
                 logger.error(f"Error adding todo: {e}")
@@ -684,6 +817,8 @@ class ThingsMCPServer:
                         if tag_info.get('warnings'):
                             result['tag_warnings'] = tag_info['warnings']
 
+                if result.get('success') and deadline is not None:
+                    return await self._verify_item_fields(id, 'to-do', result, deadline=deadline)
                 return result
             except Exception as e:
                 logger.error(f"Error updating todo: {e}")
@@ -834,11 +969,7 @@ class ThingsMCPServer:
             success=false with an actionable error instead of silently no-op'ing.
             """
             try:
-                if not items:
-                    return self._write_error("NO_CHECKLIST_ITEMS", "At least one checklist item is required")
-
-                result = await self.tools.add_checklist_items(todo_id=todo_id, items=items)
-                return result
+                return await self._write_checklist_items(todo_id, items, 'add')
             except Exception as e:
                 logger.error(f"Error adding checklist items: {e}")
                 raise
@@ -856,11 +987,7 @@ class ThingsMCPServer:
             success=false with an actionable error instead of silently no-op'ing.
             """
             try:
-                if not items:
-                    return self._write_error("NO_CHECKLIST_ITEMS", "At least one checklist item is required")
-
-                result = await self.tools.prepend_checklist_items(todo_id=todo_id, items=items)
-                return result
+                return await self._write_checklist_items(todo_id, items, 'prepend')
             except Exception as e:
                 logger.error(f"Error prepending checklist items: {e}")
                 raise
@@ -870,7 +997,7 @@ class ThingsMCPServer:
             todo_id: str = Field(..., description="ID of the todo to replace checklist items in"),
             items: List[str] = Field(..., description="List of checklist items to replace with (empty list to clear all)")
         ) -> Dict[str, Any]:
-            """Replace all checklist items in a todo. This will remove all existing checklist items and replace them with the provided items.
+            """Replace all checklist items in a todo. Existing items and their completion states are removed; replacement items start incomplete.
 
             Requires a Things URL-scheme auth token (Things: Settings > General >
             Enable Things URLs > Manage; save it to .things-auth, things-auth.txt,
@@ -878,8 +1005,7 @@ class ThingsMCPServer:
             success=false with an actionable error instead of silently no-op'ing.
             """
             try:
-                result = await self.tools.replace_checklist_items(todo_id=todo_id, items=items)
-                return result
+                return await self._write_checklist_items(todo_id, items, 'replace')
             except Exception as e:
                 logger.error(f"Error replacing checklist items: {e}")
                 raise
@@ -1064,7 +1190,7 @@ class ThingsMCPServer:
                 tag_list = _parse_tag_list(tags)
                 # Convert newline-separated todos to list
                 todos_list = [todo.strip() for todo in todos.split("\n")] if todos else None
-                return await self.tools.add_project(
+                result = await self.tools.add_project(
                     title=title,
                     notes=notes,
                     tags=tag_list,
@@ -1074,6 +1200,11 @@ class ThingsMCPServer:
                     area_title=area_title,
                     todos=todos_list
                 )
+                if result.get('success') and deadline is not None:
+                    return await self._verify_item_fields(
+                        result.get('project_id'), 'project', result, deadline=deadline,
+                    )
+                return result
             except Exception as e:
                 logger.error(f"Error adding project: {e}")
                 raise
@@ -1164,7 +1295,7 @@ class ThingsMCPServer:
                         "message": e.message
                     }
 
-                return await self.tools.update_project(
+                result = await self.tools.update_project(
                     project_id=id,
                     title=title,
                     notes=notes,
@@ -1176,6 +1307,9 @@ class ThingsMCPServer:
                     completed=completed_bool,
                     canceled=canceled_bool
                 )
+                if result.get('success') and deadline is not None:
+                    return await self._verify_item_fields(id, 'project', result, deadline=deadline)
+                return result
             except Exception as e:
                 logger.error(f"Error updating project: {e}")
                 raise

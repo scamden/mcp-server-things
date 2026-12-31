@@ -41,8 +41,8 @@ xfail - the live suite owns xfails per GBL_COMMON.md; comments cite the
 owning bead):
   - hq-z5d: move_record destination handling for 'someday'/'anytime'
     fallback quirks are exercised as observed, not asserted as "correct".
-  - hq-exe: add_checklist_items/prepend/replace enforce no cap on item
-    count - 101 items is accepted (ok), not rejected.
+  - Checklist operations enforce Things' 100-item limit and reject item
+    titles with line breaks before constructing the URL payload.
   - hq-r87: a whitespace-only tag name (e.g. "  spacey  ") is accepted
     as a distinct tag after stripping - not rejected.
   - hq-nb1: the granular TagCreationPolicy env knobs
@@ -354,6 +354,25 @@ def run_tool(
     server, fake = _make_server(auth_token=auth_token, tag_policy=tag_policy)
     if seed:
         seed(fake)
+    read_count = 0
+
+    async def read_receipt(item_id: str) -> Dict[str, Any]:
+        nonlocal read_count
+        read_count += 1
+        requested_items = kwargs.get("items", kwargs.get("checklist_items", []))
+        checklist = [] if tool_name in {
+            "add_checklist_items", "prepend_checklist_items", "replace_checklist_items"
+        } and read_count == 1 else [
+            {"title": title, "status": "incomplete"} for title in requested_items
+        ]
+        return {
+            "uuid": item_id,
+            "type": "project" if tool_name in {"add_project", "update_project"} else "to-do",
+            "dueDate": kwargs.get("deadline") or None,
+            "checklist": checklist,
+        }
+
+    server.tools.get_todo_by_id = read_receipt
     patches = _patched_things_lookups()
     for p in patches:
         p.start()
@@ -508,7 +527,7 @@ add("add_todo", {"title": "T", "heading": "SomeHeading"}, write_error("VALIDATIO
 add("add_todo", {"title": "T", "checklist_items": []}, ok(route="applescript"))
 add("add_todo", {"title": "T", "checklist_items": ["one"]}, ok(route="url_add", url_contains={"checklist-items": "one"}))
 add("add_todo", {"title": "T", "checklist_items": [f"item{i}" for i in range(100)]}, ok(route="url_add"))
-add("add_todo", {"title": "T", "checklist_items": [f"item{i}" for i in range(101)]}, ok(route="url_add"))  # hq-exe: no cap enforced
+add("add_todo", {"title": "T", "checklist_items": [f"item{i}" for i in range(101)]}, write_error("VALIDATION_ERROR"))
 
 
 # ===========================================================================
@@ -1058,10 +1077,10 @@ for tool, url_key in [
     add(tool, {"todo_id": "TODOID1", "items": ["one"]}, ok(route="url_update", url_contains={url_key: "one"}))
     add(tool, {"todo_id": "TODOID1", "items": ["a", "b", "c"]}, ok(route="url_update", url_contains={url_key: "a"}))
     add(tool, {"todo_id": "TODOID1", "items": [f"item{i}" for i in range(100)]}, ok(route="url_update"))
-    add(tool, {"todo_id": "TODOID1", "items": [f"item{i}" for i in range(101)]}, ok(route="url_update"))  # hq-exe: no cap enforced
+    add(tool, {"todo_id": "TODOID1", "items": [f"item{i}" for i in range(101)]}, write_error("VALIDATION_ERROR"))
     add(tool, {"todo_id": "TODOID1", "items": [SPECIAL_CHARS]}, ok(route="url_update"))
     add(tool, {"todo_id": "TODOID1", "items": [UNICODE_EMOJI]}, ok(route="url_update"))
-    add(tool, {"todo_id": "TODOID1", "items": [NEWLINE_TEXT]}, ok(route="url_update"))
+    add(tool, {"todo_id": "TODOID1", "items": [NEWLINE_TEXT]}, write_error("VALIDATION_ERROR"))
     add(tool, {"todo_id": "TODOID1", "items": ["one"]}, write_error("AUTH_TOKEN_NOT_CONFIGURED"), auth_token=None)
 
 add("add_checklist_items", {"todo_id": "TODOID1", "items": []}, write_error("NO_CHECKLIST_ITEMS"))

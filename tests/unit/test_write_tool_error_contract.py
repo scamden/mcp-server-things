@@ -358,6 +358,9 @@ class TestWriteToolErrorCodesAreUpperSnake:
         in `message`) is asserted directly here."""
         manager = _make_mock_applescript_manager(auth_token=None)
         server = _make_server_with_real_tools(manager)
+        server.tools.get_todo_by_id = AsyncMock(return_value={
+            "uuid": "TODO-1", "type": "to-do", "checklist": [],
+        })
         client = Client(server.mcp)
         async with client:
             result = await client.call_tool(
